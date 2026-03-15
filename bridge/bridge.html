@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Axiom Bridge</title>
+  </head>
+  <body>
+    <script>
+      const resourceName = typeof GetParentResourceName === 'function' ? GetParentResourceName() : 'axiom_bridge';
+      const bridgeUrl = 'ws://127.0.0.1:7777';
+      let socket = null;
+      let reconnectTimer = null;
+      let isReady = false;
+
+      const postCallback = async (path, payload) => {
+        try {
+          await fetch(`https://${resourceName}/${path}`, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(payload ?? {}),
+          });
+        } catch (_) {
+        }
+      };
+
+      const emit = (type, message) => {
+        if (!socket || socket.readyState !== WebSocket.OPEN) {
+          return;
+        }
+
+        socket.send(JSON.stringify({ op: 'log', level: type, message }));
+      };
+
+      const connect = () => {
+        if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+          return;
+        }
+
+        socket = new WebSocket(bridgeUrl);
+
+        socket.addEventListener('open', () => {
+          socket.send(
+            JSON.stringify({
+              op: 'hello',
+              role: 'fivem_bridge',
+              resource: resourceName,
+              version: '1.0.0',
+            }),
+          );
+          emit('system', 'FiveM bridge connected.');
+        });
+
+        socket.addEventListener('message', async (event) => {
+          let payload;
+
+          try {
+            payload = JSON.parse(event.data);
+          } catch (_) {
+            await postCallback('bridgeLog', { type: 'error', message: 'Received invalid JSON payload from desktop app.' });
+            return;
+          }
+
+          if (payload.op === 'execute') {
+            const response = await fetch(`https://${resourceName}/executeScript`, {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ script: typeof payload.script === 'string' ? payload.script : '' }),
+            });
+
+            const result = await response.json();
+
+            if (socket && socket.readyState === WebSocket.OPEN) {
+              socket.send(
+                JSON.stringify({
+                  op: 'execute:result',
+                  id: payload.id,
+                  ok: Boolean(result.ok),
+                  error: typeof result.error === 'string' ? result.error : undefined,
+                }),
+              );
+            }
+            return;
+          }
+
+          if (payload.op === 'ping' && socket && socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ op: 'pong' }));
+          }
+        });
+
+        socket.addEventListener('close', () => {
+          socket = null;
+          if (reconnectTimer) {
+            return;
+          }
+
+          reconnectTimer = window.setTimeout(() => {
+            reconnectTimer = null;
+            connect();
+          }, 3000);
+        });
+
+        socket.addEventListener('error', () => {
+          if (socket) {
+            socket.close();
+          }
+        });
+      };
+
+      window.addEventListener('message', async (event) => {
+        const { action, payload } = event.data ?? {};
+
+        if (action === 'emit' && payload) {
+          emit(payload.type ?? 'info', payload.message ?? '');
+          return;
+        }
+
+        if (action === 'ping') {
+          if (socket && socket.readyState === WebSocket.OPEN) {
+            socket.send(JSON.stringify({ op: 'pong' }));
+          }
+        }
+      });
+
+      const boot = async () => {
+        if (isReady) {
+          return;
+        }
+
+        isReady = true;
+        await postCallback('bridgeReady', {});
+        connect();
+      };
+
+      boot();
+    </script>
+  </body>
+</html>
